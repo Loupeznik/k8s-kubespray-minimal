@@ -2,6 +2,8 @@
 
 This is a minimal, production-ready Kubespray package containing only the essential files needed to deploy a two-node Kubernetes cluster with MetalLB and ingress-nginx.
 
+The deployment is based on the original [Kubespray](https://github.com/kubernetes-sigs/kubespray) repository, but stripped down to reduce size and complexity. This package is ideal for users who want a quick and easy way to set up a Kubernetes cluster without the overhead of the full Kubespray repository.
+
 ## What's Included
 
 ### Core Kubespray Files
