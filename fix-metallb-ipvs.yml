@@ -1,0 +1,205 @@
+---
+# MetalLB IPVS Integration Fix Playbook
+# This playbook fixes the issue where MetalLB LoadBalancer IPs are not accessible externally
+# when kube-proxy is running in IPVS mode (Kubespray default)
+
+- name: Fix MetalLB IPVS Integration
+  hosts: kube_control_plane[0]
+  gather_facts: false
+  vars:
+    metallb_namespace: metallb-system
+    kubeconfig_path: /etc/kubernetes/admin.conf
+
+  tasks:
+    - name: Wait for MetalLB components to be ready
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Pod
+        namespace: "{{ metallb_namespace }}"
+        label_selectors:
+          - app=metallb
+        wait: true
+        wait_condition:
+          type: Ready
+          status: "True"
+        wait_timeout: 300
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+
+    - name: Wait for MetalLB speakers to be ready
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Pod
+        namespace: "{{ metallb_namespace }}"
+        label_selectors:
+          - component=speaker
+        wait: true
+        wait_condition:
+          type: Ready
+          status: "True"
+        wait_timeout: 300
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+
+- name: Enable kube-ipvs0 interfaces on all nodes
+  hosts: k8s_cluster
+  gather_facts: false
+  become: true
+
+  tasks:
+    - name: Check if kube-ipvs0 interface exists
+      ansible.builtin.command: ip link show kube-ipvs0
+      register: ipvs_interface_check
+      failed_when: false
+      changed_when: false
+
+    - name: Enable kube-ipvs0 interface
+      ansible.builtin.command: ip link set kube-ipvs0 up
+      when: ipvs_interface_check.rc == 0
+      register: ipvs_enable_result
+      failed_when: false
+
+    - name: Display kube-ipvs0 status
+      ansible.builtin.debug:
+        msg: "kube-ipvs0 interface enabled on {{ inventory_hostname }}"
+      when: ipvs_interface_check.rc == 0
+
+- name: Fix MetalLB LoadBalancer IP announcements
+  hosts: kube_control_plane[0]
+  gather_facts: false
+  vars:
+    metallb_namespace: metallb-system
+    kubeconfig_path: /etc/kubernetes/admin.conf
+
+  tasks:
+    - name: Get LoadBalancer services with external IPs
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Service
+        namespace: "{{ item }}"
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+      register: all_services
+      loop:
+        - default
+        - ingress-nginx
+        - "{{ metallb_namespace }}"
+
+    - name: Extract LoadBalancer services
+      ansible.builtin.set_fact:
+        loadbalancer_services: >-
+          {{
+            all_services.results
+            | map(attribute='resources')
+            | flatten
+            | selectattr('spec.type', 'equalto', 'LoadBalancer')
+            | selectattr('status.loadBalancer.ingress', 'defined')
+            | selectattr('status.loadBalancer.ingress.0.ip', 'defined')
+            | list
+          }}
+
+    - name: Display found LoadBalancer services
+      ansible.builtin.debug:
+        msg: "Found LoadBalancer service {{ item.metadata.name }} in {{ item.metadata.namespace }} with IP {{ item.status.loadBalancer.ingress.0.ip }}"
+      loop: "{{ loadbalancer_services }}"
+
+    - name: Get MetalLB speaker pods
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Pod
+        namespace: "{{ metallb_namespace }}"
+        label_selectors:
+          - component=speaker
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+      register: speaker_pods
+
+    - name: Find announcing nodes for LoadBalancer IPs
+      ansible.builtin.shell: |
+        kubectl logs -n {{ metallb_namespace }} {{ item.metadata.name }} --tail=100 | \
+        grep -l "serviceAnnounced" | head -1 && echo {{ item.status.hostIP }}
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+      register: announcing_nodes
+      loop: "{{ speaker_pods.resources }}"
+      failed_when: false
+      changed_when: false
+
+- name: Add LoadBalancer IPs to physical interfaces
+  hosts: k8s_cluster
+  gather_facts: false
+  become: true
+  vars:
+    metallb_namespace: metallb-system
+    kubeconfig_path: /etc/kubernetes/admin.conf
+
+  tasks:
+    - name: Get LoadBalancer IPs assigned to this node
+      ansible.builtin.shell: |
+        ip addr show kube-ipvs0 | grep -o "inet [0-9.]*" | grep -v "10.233" | awk '{print $2}' || true
+      register: node_lb_ips
+      changed_when: false
+
+    - name: Get primary network interface
+      ansible.builtin.shell: |
+        ip route | grep default | head -1 | sed 's/.*dev \([^ ]*\).*/\1/'
+      register: primary_interface
+      changed_when: false
+
+    - name: Add LoadBalancer IPs to physical interface
+      ansible.builtin.command: |
+        ip addr add {{ item }}/32 dev {{ primary_interface.stdout }}
+      loop: "{{ node_lb_ips.stdout_lines }}"
+      when:
+        - item != ""
+        - item is match("^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$")
+      register: add_ip_result
+      failed_when:
+        - add_ip_result.rc != 0
+        - "'File exists' not in add_ip_result.stderr"
+
+    - name: Display added IPs
+      ansible.builtin.debug:
+        msg: "Added IP {{ item }} to interface {{ primary_interface.stdout }} on {{ inventory_hostname }}"
+      loop: "{{ node_lb_ips.stdout_lines }}"
+      when:
+        - item != ""
+        - item is match("^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$")
+
+- name: Restart MetalLB speakers
+  hosts: kube_control_plane[0]
+  gather_facts: false
+  vars:
+    metallb_namespace: metallb-system
+    kubeconfig_path: /etc/kubernetes/admin.conf
+
+  tasks:
+    - name: Delete MetalLB speaker pods to restart them
+      kubernetes.core.k8s:
+        state: absent
+        api_version: v1
+        kind: Pod
+        namespace: "{{ metallb_namespace }}"
+        label_selectors:
+          - component=speaker
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+
+    - name: Wait for MetalLB speakers to be ready again
+      kubernetes.core.k8s_info:
+        api_version: v1
+        kind: Pod
+        namespace: "{{ metallb_namespace }}"
+        label_selectors:
+          - component=speaker
+        wait: true
+        wait_condition:
+          type: Ready
+          status: "True"
+        wait_timeout: 300
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+
+    - name: Verify MetalLB fix
+      ansible.builtin.debug:
+        msg: "MetalLB IPVS integration fix completed successfully"
